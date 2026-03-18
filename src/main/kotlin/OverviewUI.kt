@@ -11,14 +11,50 @@ import java.awt.EventQueue
 import java.awt.FlowLayout
 import java.awt.GridBagConstraints
 import java.awt.GridBagLayout
+import java.awt.event.MouseAdapter
+import java.awt.event.MouseEvent
 import javax.swing.*
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
+import javax.swing.event.PopupMenuEvent
+import javax.swing.event.PopupMenuListener
 import javax.swing.border.Border
 import javax.swing.table.AbstractTableModel
+import javax.swing.table.TableCellRenderer
 import javax.swing.table.TableRowSorter
 import java.util.regex.Pattern
 import java.util.regex.PatternSyntaxException
+
+private val burpHighlightColors = linkedMapOf(
+    "red" to Color(0xFF, 0x66, 0x66),
+    "orange" to Color(0xFF, 0xB3, 0x47),
+    "yellow" to Color(0xFF, 0xF8, 0x5C),
+    "green" to Color(0x66, 0xE8, 0x66),
+    "cyan" to Color(0x66, 0xEA, 0xFF),
+    "blue" to Color(0x66, 0x90, 0xFF),
+    "pink" to Color(0xFF, 0xA4, 0xDC),
+    "magenta" to Color(0xE6, 0x6C, 0xFF),
+    "gray" to Color(0xC0, 0xC0, 0xC0)
+)
+
+private fun burpHighlightColor(colorName: String?): Color? {
+    return burpHighlightColors[colorName?.lowercase()]
+}
+
+private fun baseUrl(url: java.net.URL): String {
+    val port = url.port
+    val includePort = port != -1 && port != url.defaultPort
+    return if (includePort) "${url.protocol}://${url.host}:$port" else "${url.protocol}://${url.host}"
+}
+
+private fun foregroundForBackground(background: Color): Color {
+    val luminance = 0.2126 * background.red + 0.7152 * background.green + 0.0722 * background.blue
+    return if (luminance < 140) Color.WHITE else Color.BLACK
+}
+
+private fun hasHighlight(colorName: String?): Boolean {
+    return !colorName.isNullOrBlank()
+}
 
 
 class OverviewUI: ITab, IMessageEditorController {
@@ -166,6 +202,23 @@ class OverviewUI: ITab, IMessageEditorController {
             }
         }
         popupMenu.add(hideItem)
+        val highlightMenu = JMenu("Highlight")
+        popupMenu.add(highlightMenu)
+        popupMenu.addPopupMenuListener(object : PopupMenuListener {
+            override fun popupMenuWillBecomeVisible(e: PopupMenuEvent?) {
+                rebuildHighlightMenu(highlightMenu)
+            }
+            override fun popupMenuWillBecomeInvisible(e: PopupMenuEvent?) {}
+            override fun popupMenuCanceled(e: PopupMenuEvent?) {}
+        })
+        logTable.addMouseListener(object : MouseAdapter() {
+            override fun mousePressed(e: MouseEvent) {
+                selectPopupRow(e)
+            }
+            override fun mouseReleased(e: MouseEvent) {
+                selectPopupRow(e)
+            }
+        })
         logTable.componentPopupMenu = popupMenu
 
         maxGroupsFld = JTextField(settings.maxGroups.toString(), 10)
@@ -508,6 +561,82 @@ class OverviewUI: ITab, IMessageEditorController {
         logSorter.rowFilter = if (filters.size == 1) filters[0] else RowFilter.andFilter(filters)
     }
 
+    private fun selectedModelRows(): IntArray {
+        val selectedRows = logTable.selectedRows
+        val result = IntArray(selectedRows.size)
+        for ((idx, viewRow) in selectedRows.withIndex()) {
+            result[idx] = logTable.convertRowIndexToModel(viewRow)
+        }
+        return result
+    }
+
+    private fun selectPopupRow(e: MouseEvent) {
+        if (!e.isPopupTrigger) {
+            return
+        }
+        val viewRow = logTable.rowAtPoint(e.point)
+        if (viewRow < 0 || logTable.isRowSelected(viewRow)) {
+            return
+        }
+        // RowSorter active -> selection is in view coordinates.
+        logTable.selectionModel.setSelectionInterval(viewRow, viewRow)
+    }
+
+    private fun selectedBaseUrlText(): String {
+        val modelRows = selectedModelRows()
+        if (modelRows.isEmpty()) {
+            return "No row selected"
+        }
+        val logEntry = (logTable.model as TableModel).log[modelRows[0]]
+        return baseUrl(logEntry.url)
+    }
+
+    private fun applyHighlightToSelectedRows(colorName: String?) {
+        val modelRows = selectedModelRows()
+        if (modelRows.isEmpty()) {
+            return
+        }
+        val tableModel = logTable.model as TableModel
+        for (modelRow in modelRows) {
+            tableModel.setHighlight(modelRow, colorName)
+        }
+        saveLogEntries()
+        logTable.repaint()
+    }
+
+    private fun rebuildHighlightMenu(highlightMenu: JMenu) {
+        highlightMenu.removeAll()
+
+        val selectedRows = selectedModelRows()
+        if (selectedRows.isEmpty()) {
+            val noSelectionItem = JMenuItem("No row selected")
+            noSelectionItem.isEnabled = false
+            highlightMenu.add(noSelectionItem)
+            return
+        }
+
+        val previewText = selectedBaseUrlText()
+        for ((colorName, colorValue) in burpHighlightColors) {
+            val menuItem = JMenuItem(previewText)
+            menuItem.horizontalAlignment = SwingConstants.CENTER
+            menuItem.background = colorValue
+            menuItem.foreground = foregroundForBackground(colorValue)
+            menuItem.isOpaque = true
+            menuItem.toolTipText = colorName
+            menuItem.addActionListener {
+                applyHighlightToSelectedRows(colorName)
+            }
+            highlightMenu.add(menuItem)
+        }
+
+        highlightMenu.addSeparator()
+        val clearHighlightItem = JMenuItem("Clear highlight")
+        clearHighlightItem.addActionListener {
+            applyHighlightToSelectedRows(null)
+        }
+        highlightMenu.add(clearHighlightItem)
+    }
+
     fun addNewLogEntry(candidate: LogEntry, persist: Boolean = true) {
         //val persisted = BurpExtender.c.saveBuffersToTempFiles(candidate.messageInfo)
         //candidate.messageInfo = persisted
@@ -606,6 +735,7 @@ class TableModel : AbstractTableModel() {
     private val idColumn = "ID"
     private val columns = arrayOf(idColumn, urlColumn, toolColumn, responseCodeColumn, responseBodyLengthColumn, groupSizeColumn)
     val log = ArrayList<LogEntry>()
+    private var highlightedCount = 0
 
     fun resetNoShow(){
         for(i in log){
@@ -657,7 +787,26 @@ class TableModel : AbstractTableModel() {
     fun add(candidate: LogEntry) {
         val row = log.size
         log.add(candidate)
+        if (hasHighlight(candidate.messageInfo.highlight)) {
+            highlightedCount += 1
+        }
         fireTableRowsInserted(row, row)
+    }
+
+    fun hasHighlights(): Boolean {
+        return highlightedCount > 0
+    }
+
+    fun setHighlight(modelRow: Int, colorName: String?) {
+        val entry = log[modelRow]
+        val hadHighlight = hasHighlight(entry.messageInfo.highlight)
+        val hasHighlightNow = hasHighlight(colorName)
+        entry.messageInfo.highlight = colorName
+        if (hadHighlight && !hasHighlightNow) {
+            highlightedCount -= 1
+        } else if (!hadHighlight && hasHighlightNow) {
+            highlightedCount += 1
+        }
     }
 
 }
@@ -665,6 +814,33 @@ class TableModel : AbstractTableModel() {
 class Table(private val userInterface: OverviewUI): JTable() {
     init{
         model = TableModel()
+    }
+
+    override fun prepareRenderer(renderer: TableCellRenderer, row: Int, column: Int): Component {
+        val component = super.prepareRenderer(renderer, row, column)
+        if (isRowSelected(row)) {
+            return component
+        }
+
+        val tableModel = model as TableModel
+        if (!tableModel.hasHighlights()) {
+            // Ensure stale renderer colors are reset when no highlights are active.
+            component.background = background
+            component.foreground = foreground
+            return component
+        }
+
+        val logEntry = tableModel.log[convertRowIndexToModel(row)]
+        val highlightColor = burpHighlightColor(logEntry.messageInfo.highlight)
+        if (highlightColor != null) {
+            component.background = highlightColor
+            component.foreground = foregroundForBackground(highlightColor)
+        } else {
+            // Reset renderer colors when no highlight is set to avoid color bleed between rows.
+            component.background = background
+            component.foreground = foreground
+        }
+        return component
     }
 
     override fun changeSelection(row: Int, col: Int, toggle: Boolean, extend: Boolean){
