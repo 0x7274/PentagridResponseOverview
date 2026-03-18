@@ -84,6 +84,7 @@ class OverviewUI: ITab, IMessageEditorController {
     private lateinit var regexBox: JCheckBox
     private lateinit var caseInsensitiveBox: JCheckBox
     private lateinit var clearSearchButton: JButton
+    private var showHiddenBox = JCheckBox("Show hidden")
     private lateinit var searchTimer: Timer
     private lateinit var logSorter: TableRowSorter<TableModel>
     private var lastValidSearchFilter: RowFilter<TableModel, Int>? = null
@@ -202,6 +203,17 @@ class OverviewUI: ITab, IMessageEditorController {
             }
         }
         popupMenu.add(hideItem)
+        val unhideItem = JMenuItem("Unhide item(s)")
+        unhideItem.addActionListener {
+            for(i in logTable.selectedRows) {
+                (logTable.model as TableModel).log[logTable.convertRowIndexToModel(i)].hidden = false
+            }
+            saveLogEntries()
+            EventQueue.invokeLater {
+                (logTable.rowSorter as TableRowSorter<*>).sort()
+            }
+        }
+        popupMenu.add(unhideItem)
         val highlightMenu = JMenu("Highlight")
         popupMenu.add(highlightMenu)
         popupMenu.addPopupMenuListener(object : PopupMenuListener {
@@ -469,18 +481,24 @@ class OverviewUI: ITab, IMessageEditorController {
             caseInsensitiveBox.isSelected = true
             restartSearchTimer()
         }
+        showHiddenBox.addActionListener {
+            updateRowFilter()
+            (logTable.rowSorter as TableRowSorter<*>).sort()
+        }
 
         panel.add(searchLbl)
         panel.add(searchField)
         panel.add(regexBox)
         panel.add(caseInsensitiveBox)
         panel.add(clearSearchButton)
+        panel.add(showHiddenBox)
 
         BurpExtender.c.customizeUiComponent(searchLbl)
         BurpExtender.c.customizeUiComponent(searchField)
         BurpExtender.c.customizeUiComponent(regexBox)
         BurpExtender.c.customizeUiComponent(caseInsensitiveBox)
         BurpExtender.c.customizeUiComponent(clearSearchButton)
+        BurpExtender.c.customizeUiComponent(showHiddenBox)
 
         return panel
     }
@@ -556,9 +574,15 @@ class OverviewUI: ITab, IMessageEditorController {
     private fun updateRowFilter() {
         // Apply hidden-row filter + current search filter to the sorter.
         val filters = ArrayList<RowFilter<TableModel, Int>>(2)
-        filters.add(IdRowFilter())
+        if (!showHiddenBox.isSelected) {
+            filters.add(IdRowFilter())
+        }
         lastValidSearchFilter?.let { filters.add(it) }
-        logSorter.rowFilter = if (filters.size == 1) filters[0] else RowFilter.andFilter(filters)
+        logSorter.rowFilter = when {
+            filters.isEmpty() -> null
+            filters.size == 1 -> filters[0]
+            else -> RowFilter.andFilter(filters)
+        }
     }
 
     private fun selectedModelRows(): IntArray {
